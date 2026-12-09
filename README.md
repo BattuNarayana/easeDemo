@@ -37,6 +37,17 @@ The recipient simply opens the link in a browser and enters the password.
 | 🎛️ **Session Management** | Start and stop sharing directly from the desktop application. |
 | 📦 **Windows Installer** | Packaged as a standalone Windows desktop installer. |
 
+### ⬇️ Download easeDemo for Windows
+
+1. Open the [easeDemo v1.0.0 Release](https://github.com/BattuNarayana/easeDemo/releases/tag/v1.0.0).
+2. Under **Assets**, download `easeDemo Setup 1.0.0.exe`.
+3. Run the installer and complete the installation.
+4. Launch easeDemo from the Windows Start Menu.
+
+That's it! You're ready to share your locally running web applications.
+
+**Note:** Currently, easeDemo supports Windows only.
+
 ## ⚙️ How It Works
 
 ```text
