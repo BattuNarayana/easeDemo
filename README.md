@@ -51,7 +51,7 @@ easeDemo/
 ### 1. Clone the repository
 
 ```powershell
-git clone <YOUR_GITHUB_REPOSITORY_URL>
+git clone https://github.com/BattuNarayana/easeDemo.git
 cd easeDemo
 ```
 
