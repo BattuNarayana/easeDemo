@@ -84,6 +84,9 @@ function App() {
   const [feedbackMessage, setFeedbackMessage] = useState("");
   const [feedbackEmail, setFeedbackEmail] = useState("");
 
+  const [projectFolder, setProjectFolder] = useState("");
+  const [isSelectingFolder, setIsSelectingFolder] = useState(false);
+
   const isSharing = Boolean(sessionUrl);
 
   const selectedApplication = applications.find(
@@ -195,6 +198,7 @@ function App() {
 
   function handleApplicationSelect(value: string) {
     setSelectedAppKey(value);
+    setProjectFolder("");
     setError("");
 
     const application = applications.find(
@@ -206,6 +210,34 @@ function App() {
     }
   }
 
+  async function handleSelectProjectFolder() {
+    if (isSelectingFolder || isSharing || isStarting) return;
+
+    setIsSelectingFolder(true);
+    setError("");
+
+    try {
+      if (!window.easeDemo) {
+        throw new Error("Unable to connect to the easeDemo desktop agent.");
+      }
+
+      const folder = await window.easeDemo.selectProjectFolder();
+
+      if (folder) {
+        setProjectFolder(folder);
+        setSelectedAppKey("");
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to select project folder."
+      );
+    } finally {
+      setIsSelectingFolder(false);
+    }
+  }
+
   async function handleStartSharing() {
     setError("");
     setCopied(false);
@@ -213,14 +245,18 @@ function App() {
     const applicationPort = Number(port);
     const durationMinutes = Number(sessionDuration);
 
-    if (
-      !Number.isInteger(applicationPort) ||
-      applicationPort < 1 ||
-      applicationPort > 65535 ||
-      applicationPort === 8787
-    ) {
-      setError("Enter a valid application port.");
-      return;
+    // A selected Vite project uses an automatically assigned local port.
+    // Manual port validation is only required for running-application mode.
+    if (!projectFolder) {
+      if (
+        !Number.isInteger(applicationPort) ||
+        applicationPort < 1 ||
+        applicationPort > 65535 ||
+        applicationPort === 8787
+      ) {
+        setError("Enter a valid application port.");
+        return;
+      }
     }
 
     if (password.length < 8) {
@@ -245,12 +281,18 @@ function App() {
     setIsStarting(true);
 
     try {
-      const result = await window.easeDemo.startSharing(
-        selectedApplication?.host ?? null,
-        applicationPort,
-        password,
-        durationMinutes
-      );
+      const result = projectFolder
+        ? await window.easeDemo.startProjectSharing(
+            projectFolder,
+            password,
+            durationMinutes
+          )
+        : await window.easeDemo.startSharing(
+            selectedApplication?.host ?? null,
+            applicationPort,
+            password,
+            durationMinutes
+          );
 
       if (!result.success || !result.url) {
         throw new Error("Unable to create the sharing session.");
@@ -344,7 +386,13 @@ function App() {
             type="button"
             className="help-card"
             onClick={() => setActiveNav("About")}
-            style={{ border: 0, width: "100%", textAlign: "left", font: "inherit", cursor: "pointer" }}
+            style={{
+              border: 0,
+              width: "100%",
+              textAlign: "left",
+              font: "inherit",
+              cursor: "pointer",
+            }}
           >
             <div className="help-icon">
               <CircleHelp size={17} />
@@ -390,13 +438,13 @@ function App() {
             </div>
 
             <button
-  className="icon-button"
-  aria-label="Settings"
-  title="Open settings"
-  onClick={() => setActiveNav("Settings")}
->
-  <Settings size={18} />
-</button>
+              className="icon-button"
+              aria-label="Settings"
+              title="Open settings"
+              onClick={() => setActiveNav("Settings")}
+            >
+              <Settings size={18} />
+            </button>
           </div>
         </header>
 
@@ -514,8 +562,16 @@ function App() {
                   <Folder size={22} />
                 </div>
 
+                {/* Dashboard project selection section */}
                 <div className="project-details">
-                  {applications.length > 0 ? (
+                  {projectFolder ? (
+                    <>
+                      <strong>Vite project selected</strong>
+                      <span className="project-folder-path">
+                        {projectFolder}
+                      </span>
+                    </>
+                  ) : applications.length > 0 ? (
                     <>
                       <strong>
                         {selectedApplication
@@ -570,20 +626,37 @@ function App() {
                       ))}
                     </select>
                   )}
+
+                  <button
+                    type="button"
+                    className="project-folder-button"
+                    onClick={handleSelectProjectFolder}
+                    disabled={
+                      isSharing || isStarting || isSelectingFolder
+                    }
+                  >
+                    <Folder size={14} />
+                    {isSelectingFolder
+                      ? "Selecting..."
+                      : projectFolder
+                        ? "Change project folder"
+                        : "Select Vite project folder"}
+                  </button>
                 </div>
 
                 <div className="project-port">
                   <span>PORT</span>
                   <input
-                    value={port}
+                    value={projectFolder ? "AUTO" : port}
                     onChange={(e) => {
                       setPort(e.target.value);
                       setSelectedAppKey("");
+                      setProjectFolder("");
                       setError("");
                     }}
                     aria-label="Application port"
                     inputMode="numeric"
-                    disabled={isSharing || isStarting}
+                    disabled={isSharing || isStarting || Boolean(projectFolder)}
                   />
                 </div>
               </div>
@@ -814,10 +887,11 @@ function App() {
                   <button
                     className="start-button"
                     onClick={handleStartSharing}
-                    disabled={isStarting}
+                    disabled={isStarting || isSelectingFolder}
                     style={{
-                      opacity: isStarting ? 0.7 : 1,
-                      cursor: isStarting ? "wait" : "pointer",
+                      opacity: isStarting || isSelectingFolder ? 0.7 : 1,
+                      cursor:
+                        isStarting || isSelectingFolder ? "wait" : "pointer",
                     }}
                   >
                     <Zap size={17} fill="currentColor" />
@@ -831,7 +905,9 @@ function App() {
                 <div className="integration-note">
                   {isStarting
                     ? "Please wait while easeDemo establishes your public tunnel."
-                    : "Your application will be protected by password authentication."}
+                    : projectFolder
+                      ? "The selected Vite project will be built and served in production mode."
+                      : "Your application will be protected by password authentication."}
                 </div>
               )}
             </section>
@@ -992,7 +1068,10 @@ function App() {
           <div className="page-container secondary-page">
             <div className="eyebrow">GET TO KNOW THE PRODUCT</div>
             <h1>About easeDemo</h1>
-            <p>Share your locally running projects with anyone, without deploying them.</p>
+            <p>
+              Share your locally running projects with anyone, without
+              deploying them.
+            </p>
 
             <section
               className="hero-banner"
@@ -1014,17 +1093,29 @@ function App() {
                   it through a browser — without you deploying it first.
                 </p>
                 <div className="hero-features">
-                  <span><Globe size={15} /> Public link</span>
-                  <span><ShieldCheck size={15} /> Password protected</span>
+                  <span>
+                    <Globe size={15} /> Public link
+                  </span>
+                  <span>
+                    <ShieldCheck size={15} /> Password protected
+                  </span>
                 </div>
               </div>
               <div className="hero-graphic" aria-hidden="true">
                 <div className="graphic-ring ring-one" />
                 <div className="graphic-ring ring-two" />
-                <div className="graphic-center"><Globe size={43} /></div>
-                <div className="graphic-node node-one"><Code2 size={17} /></div>
-                <div className="graphic-node node-two"><LockKeyhole size={17} /></div>
-                <div className="graphic-node node-three"><ExternalLink size={17} /></div>
+                <div className="graphic-center">
+                  <Globe size={43} />
+                </div>
+                <div className="graphic-node node-one">
+                  <Code2 size={17} />
+                </div>
+                <div className="graphic-node node-two">
+                  <LockKeyhole size={17} />
+                </div>
+                <div className="graphic-node node-three">
+                  <ExternalLink size={17} />
+                </div>
               </div>
             </section>
 
@@ -1037,31 +1128,51 @@ function App() {
 
             <section className="setup-card">
               <div className="project-panel" style={{ marginTop: 0 }}>
-                <div className="project-icon"><SquareTerminal size={22} /></div>
+                <div className="project-icon">
+                  <SquareTerminal size={22} />
+                </div>
                 <div className="project-details">
                   <strong>1. Choose your local application</strong>
-                  <span>easeDemo detects running applications, or you can enter a port manually.</span>
+                  <span>
+                    easeDemo detects running applications, or you can enter a
+                    port manually.
+                  </span>
                 </div>
               </div>
               <div className="project-panel">
-                <div className="project-icon"><LockKeyhole size={22} /></div>
+                <div className="project-icon">
+                  <LockKeyhole size={22} />
+                </div>
                 <div className="project-details">
                   <strong>2. Protect the session</strong>
-                  <span>Set a password and choose how long the sharing session should remain active.</span>
+                  <span>
+                    Set a password and choose how long the sharing session
+                    should remain active.
+                  </span>
                 </div>
               </div>
               <div className="project-panel">
-                <div className="project-icon"><Network size={22} /></div>
+                <div className="project-icon">
+                  <Network size={22} />
+                </div>
                 <div className="project-details">
                   <strong>3. Share the public link</strong>
-                  <span>Send the generated URL to someone. They can open it in their browser and enter the password.</span>
+                  <span>
+                    Send the generated URL to someone. They can open it in their
+                    browser and enter the password.
+                  </span>
                 </div>
               </div>
               <div className="project-panel">
-                <div className="project-icon"><Clock3 size={22} /></div>
+                <div className="project-icon">
+                  <Clock3 size={22} />
+                </div>
                 <div className="project-details">
                   <strong>4. Access expires automatically</strong>
-                  <span>The session ends when its selected duration runs out, or when you stop sharing manually.</span>
+                  <span>
+                    The session ends when its selected duration runs out, or
+                    when you stop sharing manually.
+                  </span>
                 </div>
               </div>
             </section>
@@ -1073,30 +1184,84 @@ function App() {
               </div>
             </div>
 
-            <div className="about-feature-grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 14 }}>
-              <section className="empty-state" style={{ textAlign: "left", alignItems: "flex-start" }}>
-                <div className="empty-icon"><Globe size={22} /></div>
+            <div
+              className="about-feature-grid"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+                gap: 14,
+              }}
+            >
+              <section
+                className="empty-state"
+                style={{
+                  textAlign: "left",
+                  alignItems: "flex-start",
+                }}
+              >
+                <div className="empty-icon">
+                  <Globe size={22} />
+                </div>
                 <strong>No deployment required</strong>
-                <p>Share an app while it is still running on your development machine.</p>
+                <p>
+                  Share an app while it is still running on your development
+                  machine.
+                </p>
               </section>
-              <section className="empty-state" style={{ textAlign: "left", alignItems: "flex-start" }}>
-                <div className="empty-icon"><ShieldCheck size={22} /></div>
+              <section
+                className="empty-state"
+                style={{
+                  textAlign: "left",
+                  alignItems: "flex-start",
+                }}
+              >
+                <div className="empty-icon">
+                  <ShieldCheck size={22} />
+                </div>
                 <strong>Password-protected access</strong>
-                <p>Require a password before visitors can access the shared application.</p>
+                <p>
+                  Require a password before visitors can access the shared
+                  application.
+                </p>
               </section>
-              <section className="empty-state" style={{ textAlign: "left", alignItems: "flex-start" }}>
-                <div className="empty-icon"><Clock3 size={22} /></div>
+              <section
+                className="empty-state"
+                style={{
+                  textAlign: "left",
+                  alignItems: "flex-start",
+                }}
+              >
+                <div className="empty-icon">
+                  <Clock3 size={22} />
+                </div>
                 <strong>Time-limited sessions</strong>
-                <p>Choose a duration and let easeDemo end the session automatically.</p>
+                <p>
+                  Choose a duration and let easeDemo end the session
+                  automatically.
+                </p>
               </section>
-              <section className="empty-state" style={{ textAlign: "left", alignItems: "flex-start" }}>
-                <div className="empty-icon"><Code2 size={22} /></div>
+              <section
+                className="empty-state"
+                style={{
+                  textAlign: "left",
+                  alignItems: "flex-start",
+                }}
+              >
+                <div className="empty-icon">
+                  <Code2 size={22} />
+                </div>
                 <strong>Made for development workflows</strong>
-                <p>Useful for demos, reviews, feedback, and showing work in progress.</p>
+                <p>
+                  Useful for demos, reviews, feedback, and showing work in
+                  progress.
+                </p>
               </section>
             </div>
 
-            <div className="integration-note" style={{ marginTop: 24, textAlign: "center" }}>
+            <div
+              className="integration-note"
+              style={{ marginTop: 24, textAlign: "center" }}
+            >
               easeDemo · Version 1.0.0 · Made for developers.
             </div>
           </div>
@@ -1104,14 +1269,24 @@ function App() {
           <div className="page-container secondary-page">
             <div className="eyebrow">HELP US IMPROVE</div>
             <h1>Share your feedback</h1>
-            <p>Your suggestions help shape the next version of easeDemo.</p>
+            <p>
+              Your suggestions help shape the next version of easeDemo.
+            </p>
 
-            <section className="setup-card" style={{ marginTop: 28, maxWidth: 760 }}>
+            <section
+              className="setup-card"
+              style={{ marginTop: 28, maxWidth: 760 }}
+            >
               <div className="card-top">
-                <div className="card-title-icon"><MessageSquare size={19} /></div>
+                <div className="card-title-icon">
+                  <MessageSquare size={19} />
+                </div>
                 <div>
                   <h3>What could be better?</h3>
-                  <p>Tell us about an idea, issue, or anything that could improve your experience.</p>
+                  <p>
+                    Tell us about an idea, issue, or anything that could improve
+                    your experience.
+                  </p>
                 </div>
               </div>
 
@@ -1122,7 +1297,16 @@ function App() {
                 id="feedback-type"
                 value={feedbackType}
                 onChange={(e) => setFeedbackType(e.target.value)}
-                style={{ width: "100%", marginTop: 9, padding: "12px 13px", borderRadius: 9, color: "inherit", background: "#171923", border: "1px solid rgba(255,255,255,0.12)", outline: "none" }}
+                style={{
+                  width: "100%",
+                  marginTop: 9,
+                  padding: "12px 13px",
+                  borderRadius: 9,
+                  color: "inherit",
+                  background: "#171923",
+                  border: "1px solid rgba(255,255,255,0.12)",
+                  outline: "none",
+                }}
               >
                 <option value="Improvement">Feature or improvement idea</option>
                 <option value="Bug">Report a bug</option>
@@ -1140,15 +1324,41 @@ function App() {
                 placeholder="What did you expect? What happened? What would make easeDemo better?"
                 maxLength={3000}
                 rows={7}
-                style={{ width: "100%", boxSizing: "border-box", marginTop: 9, padding: 13, resize: "vertical", borderRadius: 9, color: "inherit", background: "#171923", border: "1px solid rgba(255,255,255,0.12)", outline: "none", font: "inherit", lineHeight: 1.6 }}
+                style={{
+                  width: "100%",
+                  boxSizing: "border-box",
+                  marginTop: 9,
+                  padding: 13,
+                  resize: "vertical",
+                  borderRadius: 9,
+                  color: "inherit",
+                  background: "#171923",
+                  border: "1px solid rgba(255,255,255,0.12)",
+                  outline: "none",
+                  font: "inherit",
+                  lineHeight: 1.6,
+                }}
               />
-              <div style={{ display: "flex", justifyContent: "space-between", marginTop: 6, fontSize: 11, opacity: 0.65 }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  marginTop: 6,
+                  fontSize: 11,
+                  opacity: 0.65,
+                }}
+              >
                 <span>Do not include passwords or sensitive information.</span>
                 <span>{feedbackMessage.length}/3000</span>
               </div>
 
               <div className="field-label" style={{ marginTop: 22 }}>
-                <label htmlFor="feedback-email">CONTACT EMAIL <span style={{ opacity: 0.65, fontWeight: 400 }}>· OPTIONAL</span></label>
+                <label htmlFor="feedback-email">
+                  CONTACT EMAIL{" "}
+                  <span style={{ opacity: 0.65, fontWeight: 400 }}>
+                    · OPTIONAL
+                  </span>
+                </label>
                 <span>Only include this if you would like a reply.</span>
               </div>
               <input
@@ -1158,12 +1368,24 @@ function App() {
                 onChange={(e) => setFeedbackEmail(e.target.value)}
                 placeholder="you@example.com"
                 maxLength={254}
-                style={{ width: "100%", boxSizing: "border-box", marginTop: 9, padding: "12px 13px", borderRadius: 9, color: "inherit", background: "#171923", border: "1px solid rgba(255,255,255,0.12)", outline: "none" }}
+                style={{
+                  width: "100%",
+                  boxSizing: "border-box",
+                  marginTop: 9,
+                  padding: "12px 13px",
+                  borderRadius: 9,
+                  color: "inherit",
+                  background: "#171923",
+                  border: "1px solid rgba(255,255,255,0.12)",
+                  outline: "none",
+                }}
               />
 
               <div className="security-note" style={{ marginTop: 20 }}>
                 <ShieldCheck size={15} />
-                Your email address is optional. Your private contact details and the team's email address will not be displayed in this form.
+                Your email address is optional. Your private contact details
+                and the team's email address will not be displayed in this
+                form.
               </div>
 
               <div className="card-divider" />
@@ -1183,15 +1405,32 @@ function App() {
                 </button>
               </div>
               <div className="integration-note">
-                Your message is not sent or stored yet. Feedback delivery through EmailJS will be configured in a future update.
+                Your message is not sent or stored yet. Feedback delivery
+                through EmailJS will be configured in a future update.
               </div>
             </section>
 
-            <div className="empty-state" style={{ marginTop: 18, maxWidth: 760, flexDirection: "row", textAlign: "left", justifyContent: "flex-start", gap: 14 }}>
-              <div className="empty-icon"><ShieldCheck size={21} /></div>
+            <div
+              className="empty-state"
+              style={{
+                marginTop: 18,
+                maxWidth: 760,
+                flexDirection: "row",
+                textAlign: "left",
+                justifyContent: "flex-start",
+                gap: 14,
+              }}
+            >
+              <div className="empty-icon">
+                <ShieldCheck size={21} />
+              </div>
               <div>
                 <strong>Privacy by design</strong>
-                <p style={{ marginTop: 5 }}>Feedback delivery will be handled through EmailJS. Private email account credentials will not be included in the desktop application.</p>
+                <p style={{ marginTop: 5 }}>
+                  Feedback delivery will be handled through EmailJS. Private
+                  email account credentials will not be included in the desktop
+                  application.
+                </p>
               </div>
             </div>
           </div>

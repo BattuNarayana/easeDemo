@@ -1,295 +1,461 @@
 
+const readline = require("readline");
 const { spawn } = require("child_process");
+
 const { startProxy } = require("./proxy");
 const { startTunnel } = require("./tunnel");
 const { createAuth } = require("./auth");
+const { buildViteProject } = require("./project");
+const { startStaticServer } = require("./static-server");
 
 const PROXY_PORT = 8787;
 
 let sessionActive = false;
 
-function copyToClipboard(text) {
+function validateHost(host) {
+    return (
+        host === undefined ||
+        host === null ||
+        host === "127.0.0.1" ||
+        host === "::1" ||
+        host === "localhost"
+    );
+}
+
+function validatePort(port) {
+    return (
+        Number.isInteger(port) &&
+        port >= 1 &&
+        port <= 65535 &&
+        port !== PROXY_PORT
+    );
+}
+
+function promptForPassword() {
     return new Promise((resolve, reject) => {
-        const clipboard = spawn("clip");
-
-        let errorOutput = "";
-
-        clipboard.stderr.on("data", (data) => {
-            errorOutput += data.toString();
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout
         });
 
-        clipboard.on("error", reject);
-
-        clipboard.on("close", (code) => {
-            if (code === 0) {
-                resolve();
-            } else {
-                reject(new Error(errorOutput || "Clipboard copy failed."));
-            }
+        rl.question("Enter sharing password: ", answer => {
+            rl.close();
+            resolve(answer);
         });
 
-        clipboard.stdin.end(text);
+        rl.on("error", error => {
+            rl.close();
+            reject(error);
+        });
     });
 }
 
-function promptHidden(label) {
-    return new Promise((resolve, reject) => {
-        const stdin = process.stdin;
+async function resolvePassword(password) {
+    const result = password === undefined
+        ? await promptForPassword()
+        : password;
 
-        if (!stdin.isTTY || typeof stdin.setRawMode !== "function") {
-            return reject(
-                new Error("Password input requires an interactive terminal.")
-            );
-        }
-
-        let password = "";
-
-        process.stdout.write(label);
-        stdin.setRawMode(true);
-        stdin.resume();
-
-        function cleanup() {
-            stdin.removeListener("keypress", onKeypress);
-            stdin.setRawMode(false);
-            process.stdout.write("\n");
-        }
-
-        function onKeypress(character, key) {
-            if (key && key.ctrl && key.name === "c") {
-                cleanup();
-                reject(new Error("Password input cancelled."));
-                return;
-            }
-
-            if (key && key.name === "return") {
-                cleanup();
-                resolve(password);
-                return;
-            }
-
-            if (key && key.name === "backspace") {
-                if (password.length > 0) {
-                    password = password.slice(0, -1);
-                    process.stdout.write("\b \b");
-                }
-                return;
-            }
-
-            if (
-                character &&
-                !(key && (key.ctrl || key.meta)) &&
-                character.length === 1
-            ) {
-                password += character;
-                process.stdout.write("*");
-            }
-        }
-
-        require("readline").emitKeypressEvents(stdin);
-        stdin.on("keypress", onKeypress);
-    });
-}
-
-async function getSharingPassword() {
-    while (true) {
-        const password = await promptHidden(
-            "Set sharing password (minimum 8 characters): "
+    if (
+        typeof result !== "string" ||
+        Buffer.byteLength(result, "utf8") < 8 ||
+        Buffer.byteLength(result, "utf8") > 1024
+    ) {
+        throw new Error(
+            "Share password must contain between 8 and 1024 bytes."
         );
-
-        if (password.length < 8) {
-            console.log("Password must contain at least 8 characters.\n");
-            continue;
-        }
-
-        const confirmation = await promptHidden(
-            "Confirm sharing password: "
-        );
-
-        if (password !== confirmation) {
-            console.log("Passwords do not match. Try again.\n");
-            continue;
-        }
-
-        return password;
     }
+
+    return result;
 }
 
-async function startSession(
-    applicationHostOrPort,
-    applicationPortOrPassword,
-    suppliedPassword
-) {
-    const isLegacyCall = typeof applicationHostOrPort === "number";
+function copyToClipboard(value) {
+    return new Promise(resolve => {
+        let command;
+        let args = [];
 
-    const applicationHost = isLegacyCall
-        ? null
-        : applicationHostOrPort;
+        if (process.platform === "win32") {
+            command = "clip";
+        } else if (process.platform === "darwin") {
+            command = "pbcopy";
+        } else {
+            command = "xclip";
+            args = ["-selection", "clipboard"];
+        }
 
-    const applicationPort = isLegacyCall
-        ? applicationHostOrPort
-        : applicationPortOrPassword;
+        let child;
 
-    const passwordInput = isLegacyCall
-        ? applicationPortOrPassword
-        : suppliedPassword;
+        try {
+            child = spawn(command, args, {
+                windowsHide: true,
+                stdio: ["pipe", "ignore", "ignore"]
+            });
+        } catch {
+            resolve(false);
+            return;
+        }
 
+        let completed = false;
+
+        function finish(success) {
+            if (completed) return;
+
+            completed = true;
+            resolve(success);
+        }
+
+        child.once("error", () => finish(false));
+        child.once("close", code => finish(code === 0));
+
+        child.stdin.once("error", () => finish(false));
+        child.stdin.end(value);
+    });
+}
+
+function reserveSession() {
     if (sessionActive) {
-        throw new Error("A sharing session is already active.");
+        throw new Error(
+            "A sharing session is already running or starting."
+        );
     }
 
     sessionActive = true;
+}
 
-    let proxy;
-    let tunnel;
-    let stopped = false;
+function releaseSession() {
+    sessionActive = false;
+}
+
+function normalizeArguments(hostOrPort, portOrPassword, password) {
+    let host;
+    let port;
+    let resolvedPassword;
+
+    if (typeof hostOrPort === "number") {
+        // Legacy: startSession(port, password)
+        host = "127.0.0.1";
+        port = hostOrPort;
+        resolvedPassword = portOrPassword;
+    } else {
+        // Current: startSession(host, port, password)
+        host = hostOrPort || "127.0.0.1";
+        port = portOrPassword;
+        resolvedPassword = password;
+    }
+
+    if (!validateHost(host)) {
+        throw new Error(
+            "Only localhost applications can be shared."
+        );
+    }
+
+    if (!validatePort(port)) {
+        throw new Error("Invalid application port.");
+    }
+
+    return {
+        host,
+        port,
+        password: resolvedPassword
+    };
+}
+
+async function startSessionResources(
+    host,
+    port,
+    suppliedPassword,
+    staticServer = null
+) {
+    let auth = null;
+    let proxy = null;
+    let tunnel = null;
+
+    let stopping = false;
+    let stopPromise = null;
+    let startupComplete = false;
+
+    let session;
+
+    async function stopResources() {
+        if (stopPromise) {
+            return stopPromise;
+        }
+
+        stopping = true;
+
+        stopPromise = (async () => {
+            const errors = [];
+
+            // Stop the public tunnel first.
+            if (tunnel) {
+                try {
+                    await tunnel.stop();
+                    tunnel = null;
+                } catch (error) {
+                    errors.push(
+                        new Error(
+                            `Tunnel shutdown failed: ${error.message}`
+                        )
+                    );
+                }
+            }
+
+            // Stop accepting requests through the local proxy.
+            if (proxy) {
+                try {
+                    await proxy.stop();
+                    proxy = null;
+                } catch (error) {
+                    errors.push(
+                        new Error(
+                            `Proxy shutdown failed: ${error.message}`
+                        )
+                    );
+                }
+            }
+
+            // Invalidate all authentication sessions.
+            if (auth) {
+                try {
+                    auth.destroy();
+                    auth = null;
+                } catch (error) {
+                    errors.push(
+                        new Error(
+                            `Authentication cleanup failed: ${error.message}`
+                        )
+                    );
+                }
+            }
+
+            // Stop the project's static server, if present.
+            if (staticServer) {
+                try {
+                    await staticServer.stop();
+                    staticServer = null;
+                } catch (error) {
+                    errors.push(
+                        new Error(
+                            `Static server shutdown failed: ${error.message}`
+                        )
+                    );
+                }
+            }
+
+            if (errors.length > 0) {
+                throw new AggregateError(
+                    errors,
+                    "One or more sharing resources could not be stopped."
+                );
+            }
+
+            releaseSession();
+
+            console.log("[easeDemo] Sharing session stopped.");
+        })();
+
+        try {
+            await stopPromise;
+        } catch (error) {
+            // Permit another cleanup attempt.
+            stopPromise = null;
+            throw error;
+        }
+    }
 
     try {
-        if (
-            applicationHost !== null &&
-            applicationHost !== "127.0.0.1" &&
-            applicationHost !== "::1"
-        ) {
-            throw new Error("Invalid application host.");
+        const password = await resolvePassword(suppliedPassword);
+
+        if (stopping) {
+            throw new Error("Session startup was cancelled.");
         }
 
-        if (
-            !Number.isInteger(applicationPort) ||
-            applicationPort < 1 ||
-            applicationPort > 65535 ||
-            applicationPort === PROXY_PORT
-        ) {
-            throw new Error("Invalid application port.");
-        }
-
-        console.log("\nStarting easeDemo sharing session...\n");
-
-        const password =
-            passwordInput === undefined
-                ? await getSharingPassword()
-                : passwordInput;
-
-        if (
-            typeof password !== "string" ||
-            password.length < 8 ||
-            password.length > 1024
-        ) {
-            throw new Error("Password must contain at least 8 characters.");
-        }
-
-        const auth = createAuth(password);
+        auth = createAuth(password);
 
         proxy = await startProxy(
-            applicationHost,
-            applicationPort,
+            host,
+            port,
             PROXY_PORT,
             auth
         );
 
-        tunnel = await startTunnel(proxy.port);
-
-        try {
-            await copyToClipboard(tunnel.url);
-            console.log("Public URL copied to clipboard!");
-        } catch (error) {
-            console.log("Could not copy URL automatically:", error.message);
+        if (stopping) {
+            throw new Error("Session startup was cancelled.");
         }
+
+        tunnel = await startTunnel(
+            proxy.port,
+            {
+                onExit(info) {
+                    if (!startupComplete || stopping) return;
+
+                    console.error(
+                        "[easeDemo] Public tunnel terminated unexpectedly:",
+                        info
+                    );
+
+                    void stopResources().catch(error => {
+                        console.error(
+                            "[easeDemo] Unexpected-exit cleanup failed:",
+                            error
+                        );
+                    });
+                }
+            }
+        );
+
+        if (stopping) {
+            throw new Error("Session startup was cancelled.");
+        }
+
+        startupComplete = true;
 
         const startedAt = new Date().toISOString();
 
-        console.log("\neaseDemo sharing is live!");
-        console.log(`Application: ${proxy.targetHost}:${applicationPort}`);
-        console.log(`Public URL: ${tunnel.url}`);
-        console.log("Password: Set by you (not displayed)\n");
-
-        return {
+        session = {
             url: tunnel.url,
-            host: proxy.targetHost,
-            port: applicationPort,
+            host,
+            port,
             startedAt,
 
-            async stop() {
-                if (stopped) return;
-                stopped = true;
-
-                console.log("Stopping easeDemo sharing session...");
-
-                let shutdownError;
-
-                if (tunnel) {
-                    try {
-                        await tunnel.stop();
-                    } catch (error) {
-                        shutdownError = error;
-                    } finally {
-                        tunnel = null;
-                    }
-                }
-
-                if (proxy) {
-                    try {
-                        await proxy.stop();
-                    } catch (error) {
-                        shutdownError = shutdownError || error;
-                    } finally {
-                        proxy = null;
-                    }
-                }
-
-                sessionActive = false;
-
-                if (shutdownError) {
-                    throw shutdownError;
-                }
-
-                console.log("easeDemo session stopped.");
+            stop() {
+                return stopResources();
             }
         };
+
+        // Clipboard copying is best-effort.
+        try {
+            const copied = await copyToClipboard(tunnel.url);
+
+            if (copied) {
+                console.log(
+                    "[easeDemo] Public URL copied to clipboard."
+                );
+            }
+        } catch (error) {
+            console.warn(
+                "[easeDemo] Could not copy URL:",
+                error.message
+            );
+        }
+
+        return session;
     } catch (error) {
-        console.error("Session startup failed:", error.message);
-
         try {
-            if (tunnel) await tunnel.stop();
+            await stopResources();
         } catch (cleanupError) {
-            console.error("Tunnel cleanup failed:", cleanupError.message);
+            console.error(
+                "[easeDemo] Startup cleanup failed:",
+                cleanupError
+            );
+
+            throw new AggregateError(
+                [error, cleanupError],
+                "Session startup failed and resource cleanup was incomplete."
+            );
         }
 
-        try {
-            if (proxy) await proxy.stop();
-        } catch (cleanupError) {
-            console.error("Proxy cleanup failed:", cleanupError.message);
-        }
-
-        sessionActive = false;
         throw error;
     }
 }
 
-if (require.main === module) {
-    const applicationPort = Number(process.argv[2] || 5173);
+async function startSession(hostOrPort, portOrPassword, password) {
+    const args = normalizeArguments(
+        hostOrPort,
+        portOrPassword,
+        password
+    );
 
-    let session;
-    let stopping = false;
+    reserveSession();
 
-    startSession(applicationPort)
-        .then((result) => {
-            session = result;
+    console.log(
+        `[easeDemo] Starting sharing session for port ${args.port}...`
+    );
 
-            process.once("SIGINT", async () => {
-                if (stopping) return;
-                stopping = true;
-
-                try {
-                    await session.stop();
-                    process.exitCode = 0;
-                } catch (error) {
-                    console.error("Shutdown failed:", error.message);
-                    process.exitCode = 1;
-                }
-            });
-        })
-        .catch(() => {
-            process.exitCode = 1;
-        });
+    return startSessionResources(
+        args.host,
+        args.port,
+        args.password
+    );
 }
 
-module.exports = { startSession };
+async function startViteProjectSession(
+    projectFolder,
+    password
+) {
+    if (
+        typeof projectFolder !== "string" ||
+        projectFolder.trim().length === 0
+    ) {
+        throw new Error("A valid project folder is required.");
+    }
+
+    // Acquire the lock before building.
+    reserveSession();
+
+    let staticServer = null;
+
+    try {
+        console.log(
+            "[easeDemo] Preparing project for sharing..."
+        );
+
+        const buildResult = await buildViteProject(projectFolder);
+
+        if (
+            !buildResult ||
+            typeof buildResult.outputDirectory !== "string"
+        ) {
+            throw new Error(
+                "Project build did not return a valid output directory."
+            );
+        }
+
+        console.log(
+            "[easeDemo] Project build completed."
+        );
+
+        staticServer = await startStaticServer(
+            buildResult.outputDirectory
+        );
+
+        console.log(
+            "[easeDemo] Starting project sharing session..."
+        );
+
+        return await startSessionResources(
+            staticServer.host,
+            staticServer.port,
+            password,
+            staticServer
+        );
+    } catch (error) {
+        if (staticServer) {
+            try {
+                await staticServer.stop();
+                staticServer = null;
+            } catch (cleanupError) {
+                console.error(
+                    "[easeDemo] Static server cleanup failed:",
+                    cleanupError
+                );
+
+                throw new AggregateError(
+                    [error, cleanupError],
+                    "Project sharing failed and static server cleanup was incomplete."
+                );
+            }
+        }
+
+        // Release the lock only if no resources remain.
+        if (!staticServer) {
+            releaseSession();
+        }
+
+        throw error;
+    }
+}
+
+module.exports = {
+    startSession,
+    startViteProjectSession
+};

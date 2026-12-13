@@ -30,38 +30,40 @@
     "wait-on": "latest"
   },
   "build": {
-  "appId": "com.easedemo.desktop",
-  "productName": "easeDemo",
-  "directories": {
-    "output": "release"
-  },
-  "asar": true,
-  "files": [
-    "dist/**/*",
-    "electron/**/*",
-    "package.json"
-  ],
-  "extraResources": [
-    {
-      "from": "resources/cloudflared.exe",
-      "to": "cloudflared/cloudflared.exe"
-    }
-  ],
-  "win": {
-    "target": [
+    "appId": "com.easedemo.desktop",
+    "productName": "easeDemo",
+    "directories": {
+      "output": "release"
+    },
+    "asar": true,
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
       {
-        "target": "nsis",
-        "arch": ["x64"]
+        "from": "resources/cloudflared.exe",
+        "to": "cloudflared/cloudflared.exe"
       }
-    ]
-  },
-  "nsis": {
-    "oneClick": false,
-    "perMachine": false,
-    "allowToChangeInstallationDirectory": true,
-    "createDesktopShortcut": true,
-    "createStartMenuShortcut": true,
-    "shortcutName": "easeDemo"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "easeDemo"
+    }
   }
-}
 }

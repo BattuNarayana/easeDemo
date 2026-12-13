@@ -2,13 +2,23 @@
 const { execFileSync } = require("child_process");
 const path = require("path");
 
-const EXCLUDED_PORTS = new Set([8787, 5174]);
-const PROBE_TIMEOUT_MS = 2500;
+const EXCLUDED_PORTS = new Set([8787]);
 
-// Convert a netstat listening address into a host we can probe locally.
+const PROBE_TIMEOUT_MS = 2500;
+const MAX_HTML_BYTES = 1024 * 1024;
+const MAX_CONCURRENT_PROBES = 10;
+const PROCESS_MAX_BUFFER = 20 * 1024 * 1024;
+
+// --------------------------------------------------
+// NETWORK ENDPOINT DISCOVERY
+// --------------------------------------------------
+
 function getProbeHost(address) {
     if (address === "0.0.0.0") return "127.0.0.1";
-    if (address === "[::]" || address === "::") return "::1";
+
+    if (address === "[::]" || address === "::") {
+        return "::1";
+    }
 
     if (address.startsWith("[") && address.endsWith("]")) {
         return address.slice(1, -1);
@@ -17,13 +27,15 @@ function getProbeHost(address) {
     return address;
 }
 
-// Get listening TCP endpoints on Windows.
-// Keep IPv4 and IPv6 endpoints separate, even when their ports match.
 function getListeningPorts() {
     const output = execFileSync(
         "netstat",
         ["-ano", "-p", "tcp"],
-        { encoding: "utf8" }
+        {
+            encoding: "utf8",
+            maxBuffer: PROCESS_MAX_BUFFER,
+            windowsHide: true
+        }
     );
 
     const endpoints = [];
@@ -47,38 +59,42 @@ function getListeningPorts() {
 
         if (
             !Number.isInteger(port) ||
+            port < 1 ||
+            port > 65535 ||
             !Number.isInteger(pid) ||
+            pid <= 0 ||
             EXCLUDED_PORTS.has(port) ||
             pid === 4
         ) {
             continue;
         }
 
-        const host = getProbeHost(address);
-
         endpoints.push({
             port,
             pid,
-            host,
+            host: getProbeHost(address),
             address
         });
     }
 
-    // Remove only genuinely duplicate endpoints.
-    // Do NOT merge IPv4 and IPv6 listeners.
     return [
         ...new Map(
-            endpoints.map(item => [
-                `${item.host}:${item.port}:${item.pid}`,
-                item
+            endpoints.map(endpoint => [
+                `${endpoint.host}:${endpoint.port}:${endpoint.pid}`,
+                endpoint
             ])
         ).values()
     ];
 }
 
-// Retrieve process information in one PowerShell query.
+// --------------------------------------------------
+// PROCESS INFORMATION
+// --------------------------------------------------
+
 function getProcesses() {
     const command = `
+        $ErrorActionPreference = 'Stop'
+
         Get-CimInstance Win32_Process |
         Select-Object ProcessId, Name, CommandLine |
         ConvertTo-Json -Compress
@@ -86,14 +102,23 @@ function getProcesses() {
 
     const output = execFileSync(
         "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", command],
+        [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            command
+        ],
         {
             encoding: "utf8",
-            maxBuffer: 10 * 1024 * 1024
+            maxBuffer: PROCESS_MAX_BUFFER,
+            windowsHide: true,
+            timeout: 15000
         }
     ).trim();
 
-    if (!output) return new Map();
+    if (!output) {
+        return new Map();
+    }
 
     const data = JSON.parse(output);
     const processes = Array.isArray(data) ? data : [data];
@@ -102,14 +127,13 @@ function getProcesses() {
         processes.map(process => [
             Number(process.ProcessId),
             {
-                name: process.Name,
+                name: process.Name || "Unknown",
                 commandLine: process.CommandLine || ""
             }
         ])
     );
 }
 
-// Extract project name from the process command line.
 function getProjectName(commandLine) {
     const match = commandLine.match(
         /([a-z]:\\.*?)(?:\\node_modules\\)/i
@@ -117,52 +141,73 @@ function getProjectName(commandLine) {
 
     if (!match) return null;
 
-    return path.basename(match[1]);
+    return path.basename(match[1].replace(/[\\]+$/, ""));
 }
 
-// Identify likely frontend framework.
+// Avoid detecting easeDemo's own development renderer as a user project.
+// Port 5174 is NOT globally excluded.
+function isEaseDemoDevServer(endpoint, processInfo) {
+    if (endpoint.port !== 5174) {
+        return false;
+    }
+
+    const commandLine = processInfo.commandLine.toLowerCase();
+    const processName = processInfo.name.toLowerCase();
+
+    return (
+        processName === "node.exe" &&
+        commandLine.includes("apps\\desktop") &&
+        commandLine.includes("vite")
+    );
+}
+
+// --------------------------------------------------
+// FRAMEWORK DETECTION
+// --------------------------------------------------
+
 function detectFramework(commandLine, html) {
-    const combined = `${commandLine} ${html}`.toLowerCase();
+    const command = commandLine.toLowerCase();
+    const markup = html.toLowerCase();
 
     if (
-        combined.includes("next dev") ||
-        combined.includes(".next/") ||
-        combined.includes("__next")
+        command.includes("next dev") ||
+        command.includes("next-server") ||
+        markup.includes("__next")
     ) {
         return "Next.js";
     }
 
     if (
-        combined.includes("vite") ||
-        combined.includes("/@vite/client")
+        command.includes("vite") ||
+        markup.includes("/@vite/client")
     ) {
         return "Vite";
     }
 
     if (
-        combined.includes("react-scripts") ||
-        combined.includes("webpack-dev-server")
+        command.includes("react-scripts") ||
+        command.includes("webpack-dev-server")
     ) {
         return "Create React App / Webpack";
     }
 
     if (
-        combined.includes("nuxt") ||
-        combined.includes("__nuxt")
+        command.includes("nuxt") ||
+        markup.includes("__nuxt")
     ) {
         return "Nuxt";
     }
 
     if (
-        combined.includes("angular") ||
-        combined.includes("ng-version")
+        command.includes("angular") ||
+        markup.includes("ng-version")
     ) {
         return "Angular";
     }
 
     if (
-        combined.includes("vue") ||
-        combined.includes("data-v-app")
+        command.includes("vue") ||
+        markup.includes("data-v-app")
     ) {
         return "Vue";
     }
@@ -170,22 +215,92 @@ function detectFramework(commandLine, html) {
     return "Unknown";
 }
 
-// Build a valid URL for IPv4 or IPv6.
+// --------------------------------------------------
+// URL HANDLING
+// --------------------------------------------------
+
 function buildUrl(host, port) {
-    const formattedHost = host.includes(":")
-        ? `[${host}]`
-        : host;
+    let formattedHost = host;
+
+    if (host.includes(":")) {
+        // URL requires IPv6 addresses to be enclosed in brackets.
+        // Encode zone identifiers if present.
+        formattedHost = host.replace(/%/g, "%25");
+        formattedHost = `[${formattedHost}]`;
+    }
 
     return `http://${formattedHost}:${port}`;
 }
 
-// Check whether a specific endpoint serves an HTML application.
+// --------------------------------------------------
+// BOUNDED HTTP RESPONSE READING
+// --------------------------------------------------
+
+async function readLimitedResponse(response) {
+    if (!response.body) {
+        return null;
+    }
+
+    const reader = response.body.getReader();
+    const chunks = [];
+
+    let totalBytes = 0;
+
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+
+            if (done) break;
+
+            totalBytes += value.byteLength;
+
+            if (totalBytes > MAX_HTML_BYTES) {
+                await reader.cancel();
+                return null;
+            }
+
+            chunks.push(value);
+        }
+
+        const combined = new Uint8Array(totalBytes);
+
+        let offset = 0;
+
+        for (const chunk of chunks) {
+            combined.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+
+        return new TextDecoder().decode(combined);
+    } catch {
+        try {
+            await reader.cancel();
+        } catch {
+            // The response may already be closed.
+        }
+
+        return null;
+    } finally {
+        reader.releaseLock();
+    }
+}
+
+// --------------------------------------------------
+// HTTP APPLICATION PROBE
+// --------------------------------------------------
+
 async function checkHttp(host, port) {
     const url = buildUrl(host, port);
+    const controller = new AbortController();
+
+    const timeout = setTimeout(() => {
+        controller.abort();
+    }, PROBE_TIMEOUT_MS);
 
     try {
         const response = await fetch(url, {
-            signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+            signal: controller.signal,
+            redirect: "manual",
             headers: {
                 Accept: "text/html"
             }
@@ -194,48 +309,106 @@ async function checkHttp(host, port) {
         const contentType =
             response.headers.get("content-type") || "";
 
-        if (!response.ok || !contentType.includes("text/html")) {
+        if (
+            !response.ok ||
+            response.status >= 300 ||
+            !contentType.toLowerCase().includes("text/html")
+        ) {
+            await response.body?.cancel();
             return null;
         }
 
-        const html = await response.text();
+        const html = await readLimitedResponse(response);
 
-        if (!/<html[\s>]/i.test(html)) {
+        if (!html || !/<html[\s>]/i.test(html)) {
             return null;
         }
 
         const titleMatch = html.match(
-            /<title[^>]*>(.*?)<\/title>/i
+            /<title[^>]*>([\s\S]*?)<\/title>/i
         );
 
         return {
-            title: titleMatch?.[1]?.trim() || "Untitled Application",
+            title: titleMatch?.[1]?.replace(/\s+/g, " ").trim()
+                || "Untitled Application",
             status: response.status,
             html
         };
-
     } catch {
         return null;
+    } finally {
+        clearTimeout(timeout);
     }
 }
 
-// Main detection function.
+// --------------------------------------------------
+// CONCURRENCY CONTROL
+// --------------------------------------------------
+
+async function mapWithConcurrency(items, limit, mapper) {
+    const results = new Array(items.length);
+    let nextIndex = 0;
+
+    async function worker() {
+        while (true) {
+            const index = nextIndex++;
+
+            if (index >= items.length) {
+                return;
+            }
+
+            try {
+                results[index] = await mapper(items[index]);
+            } catch {
+                results[index] = null;
+            }
+        }
+    }
+
+    const workerCount = Math.min(limit, items.length);
+
+    await Promise.all(
+        Array.from({ length: workerCount }, () => worker())
+    );
+
+    return results;
+}
+
+// --------------------------------------------------
+// MAIN DETECTION FUNCTION
+// --------------------------------------------------
+
 async function detectApplications() {
     const endpoints = getListeningPorts();
     const processes = getProcesses();
 
-    const results = await Promise.all(
-        endpoints.map(async ({ port, pid, host, address }) => {
-            const process = processes.get(pid);
+    const results = await mapWithConcurrency(
+        endpoints,
+        MAX_CONCURRENT_PROBES,
+        async ({ port, pid, host, address }) => {
+            const processInfo = processes.get(pid);
 
-            if (!process) return null;
+            if (!processInfo) {
+                return null;
+            }
+
+            if (
+                isEaseDemoDevServer(
+                    { port, pid, host, address },
+                    processInfo
+                )
+            ) {
+                return null;
+            }
 
             const result = await checkHttp(host, port);
 
-            if (!result) return null;
+            if (!result) {
+                return null;
+            }
 
             const projectName = getProjectName(
-                process.commandLine
+                processInfo.commandLine
             );
 
             return {
@@ -245,31 +418,40 @@ async function detectApplications() {
                 pid,
                 host,
                 address,
-                process: process.name,
+                process: processInfo.name,
                 framework: detectFramework(
-                    process.commandLine,
+                    processInfo.commandLine,
                     result.html
                 ),
                 status: result.status,
                 url: buildUrl(host, port)
             };
-        })
+        }
     );
 
     return results
         .filter(Boolean)
         .sort((a, b) => {
-            if (a.port !== b.port) return a.port - b.port;
+            if (a.port !== b.port) {
+                return a.port - b.port;
+            }
+
             return a.host.localeCompare(b.host);
         });
 }
 
-// Allow other modules to call detection.
+// --------------------------------------------------
+// EXPORTS
+// --------------------------------------------------
+
 module.exports = {
     detectApplications
 };
 
-// Run directly from terminal for testing.
+// --------------------------------------------------
+// DIRECT TERMINAL TEST
+// --------------------------------------------------
+
 if (require.main === module) {
     console.log("\n========== easeDemo ==========");
     console.log("Scanning for running applications...\n");
@@ -281,16 +463,16 @@ if (require.main === module) {
                 return;
             }
 
-            applications.forEach((app, index) => {
-                console.log(`${index + 1}. ${app.name}`);
-                console.log(`   Title:     ${app.title}`);
-                console.log(`   URL:       ${app.url}`);
-                console.log(`   Port:      ${app.port}`);
-                console.log(`   Host:      ${app.host}`);
-                console.log(`   PID:       ${app.pid}`);
-                console.log(`   Process:   ${app.process}`);
-                console.log(`   Framework: ${app.framework}`);
-                console.log(`   Status:    ${app.status}\n`);
+            applications.forEach((application, index) => {
+                console.log(`${index + 1}. ${application.name}`);
+                console.log(`   Title:     ${application.title}`);
+                console.log(`   URL:       ${application.url}`);
+                console.log(`   Port:      ${application.port}`);
+                console.log(`   Host:      ${application.host}`);
+                console.log(`   PID:       ${application.pid}`);
+                console.log(`   Process:   ${application.process}`);
+                console.log(`   Framework: ${application.framework}`);
+                console.log(`   Status:    ${application.status}\n`);
             });
 
             console.log(
@@ -302,6 +484,7 @@ if (require.main === module) {
                 "Application detection failed:",
                 error.message
             );
+
             process.exitCode = 1;
         });
 }

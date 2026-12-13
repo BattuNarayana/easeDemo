@@ -9,8 +9,12 @@ const SESSION_DURATION = 8 * 60 * 60 * 1000;
 const ATTEMPT_RECORD_TTL = 10 * 60 * 1000;
 const MAX_ATTEMPT_RECORDS = 10000;
 const MAX_REQUEST_BODY_BYTES = 4096;
+const MAX_PASSWORD_BYTES = 1024;
 
 const MAX_CONCURRENT_HASH_JOBS = 5;
+const MAX_ACTIVE_SESSIONS = 10000;
+
+const CLEANUP_INTERVAL_MS = 60 * 1000;
 
 const HASH_QUEUE_RETRY_MESSAGE =
     "Authentication server is busy. Please try again.";
@@ -19,9 +23,13 @@ const ATTEMPT_STORE_FULL_MESSAGE =
     "Authentication is temporarily unavailable. Please try again later.";
 
 function createAuth(password) {
-    if (typeof password !== "string" || password.length < 8) {
+    if (
+        typeof password !== "string" ||
+        Buffer.byteLength(password, "utf8") < 8 ||
+        Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES
+    ) {
         throw new Error(
-            "Share password must contain at least 8 characters."
+            "Share password must contain between 8 and 1024 bytes."
         );
     }
 
@@ -32,6 +40,7 @@ function createAuth(password) {
     const attempts = new Map();
 
     let activeHashJobs = 0;
+    let destroyed = false;
 
     // Escape HTML before inserting dynamic text into a page.
     function escapeHtml(value) {
@@ -44,9 +53,17 @@ function createAuth(password) {
         })[char]);
     }
 
-    // Remove expired attempt records.
-    function cleanupAttempts() {
+    // Remove expired authentication sessions and attempt records.
+    function cleanup() {
+        if (destroyed) return;
+
         const now = Date.now();
+
+        for (const [token, expiry] of sessions) {
+            if (now >= expiry) {
+                sessions.delete(token);
+            }
+        }
 
         for (const [client, record] of attempts) {
             const inactive =
@@ -61,18 +78,19 @@ function createAuth(password) {
         }
     }
 
-    // Identify the requesting client.
+    const cleanupTimer = setInterval(
+        cleanup,
+        CLEANUP_INTERVAL_MS
+    );
+
+    if (typeof cleanupTimer.unref === "function") {
+        cleanupTimer.unref();
+    }
+
+    // Identify clients using the actual TCP connection.
+    // Do not blindly trust forwarded IP headers.
     function getClientKey(req) {
-        const cloudflareIP = req.headers["cf-connecting-ip"];
-
-        if (
-            typeof cloudflareIP === "string" &&
-            net.isIP(cloudflareIP.trim())
-        ) {
-            return cloudflareIP.trim();
-        }
-
-        const remoteAddress = req.socket.remoteAddress;
+        const remoteAddress = req.socket?.remoteAddress;
 
         if (
             typeof remoteAddress === "string" &&
@@ -86,13 +104,14 @@ function createAuth(password) {
 
     // Retrieve or create a bounded attempt record.
     function getAttemptRecord(client) {
-        cleanupAttempts();
+        cleanup();
 
         const existingRecord = attempts.get(client);
 
         if (existingRecord) {
             existingRecord.lastAttemptAt = Date.now();
 
+            // Move the record to the newest position.
             attempts.delete(client);
             attempts.set(client, existingRecord);
 
@@ -100,7 +119,21 @@ function createAuth(password) {
         }
 
         if (attempts.size >= MAX_ATTEMPT_RECORDS) {
-            return null;
+            // Evict the oldest record that is not currently locked.
+            let evicted = false;
+            const now = Date.now();
+
+            for (const [key, record] of attempts) {
+                if (now >= record.blockedUntil) {
+                    attempts.delete(key);
+                    evicted = true;
+                    break;
+                }
+            }
+
+            if (!evicted) {
+                return null;
+            }
         }
 
         const record = {
@@ -116,13 +149,27 @@ function createAuth(password) {
 
     // Extract the authentication cookie.
     function getSessionToken(req) {
-        const cookies = (req.headers.cookie || "").split(";");
+        const cookieHeader = req.headers.cookie;
+
+        if (typeof cookieHeader !== "string") {
+            return null;
+        }
+
+        const cookies = cookieHeader.split(";");
 
         for (const cookie of cookies) {
-            const [name, ...value] = cookie.trim().split("=");
+            const separator = cookie.indexOf("=");
+
+            if (separator === -1) continue;
+
+            const name = cookie.slice(0, separator).trim();
 
             if (name === COOKIE_NAME) {
-                return value.join("=");
+                const value = cookie.slice(separator + 1).trim();
+
+                return /^[a-f0-9]{64}$/i.test(value)
+                    ? value
+                    : null;
             }
         }
 
@@ -131,6 +178,8 @@ function createAuth(password) {
 
     // Check whether the request has a valid session.
     function isAuthorized(req) {
+        if (destroyed) return false;
+
         const token = getSessionToken(req);
 
         if (!token) return false;
@@ -147,12 +196,17 @@ function createAuth(password) {
         return true;
     }
 
-    // Shared response headers for authentication pages.
+    // Shared security headers for authentication pages.
     function getPageHeaders() {
         return {
             "Content-Type": "text/html; charset=utf-8",
             "Cache-Control": "no-store",
+            "Pragma": "no-cache",
             "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "Permissions-Policy":
+                "camera=(), microphone=(), geolocation=()",
             "Content-Security-Policy":
                 "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         };
@@ -160,7 +214,12 @@ function createAuth(password) {
 
     // Render the protected application login page.
     function sendLoginPage(res, message = "", status = 401) {
-        if (res.headersSent || res.writableEnded) {
+        if (
+            destroyed ||
+            res.headersSent ||
+            res.writableEnded ||
+            res.destroyed
+        ) {
             return;
         }
 
@@ -597,7 +656,12 @@ button:focus-visible {
 
     // Show a success page after successful authentication.
     function sendUnlockPage(res, token) {
-        if (res.headersSent || res.writableEnded) {
+        if (
+            destroyed ||
+            res.headersSent ||
+            res.writableEnded ||
+            res.destroyed
+        ) {
             return;
         }
 
@@ -605,7 +669,7 @@ button:focus-visible {
             ...getPageHeaders(),
 
             "Set-Cookie":
-                `${COOKIE_NAME}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=28800`
+                `${COOKIE_NAME}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${Math.floor(SESSION_DURATION / 1000)}`
         });
 
         res.end(`<!DOCTYPE html>
@@ -752,10 +816,83 @@ p {
 </html>`);
     }
 
+    // Validate the login request's origin.
+    function hasValidRequestOrigin(req) {
+        const fetchSite = req.headers["sec-fetch-site"];
+
+        if (
+            typeof fetchSite === "string" &&
+            fetchSite.toLowerCase() === "cross-site"
+        ) {
+            return false;
+        }
+
+        const origin = req.headers.origin;
+
+        // Non-browser clients may omit Origin.
+        if (origin === undefined) {
+            return true;
+        }
+
+        if (typeof origin !== "string") {
+            return false;
+        }
+
+        try {
+            const parsedOrigin = new URL(origin);
+            const requestHost = req.headers.host;
+
+            return Boolean(
+                requestHost &&
+                parsedOrigin.host.toLowerCase() ===
+                    requestHost.toLowerCase() &&
+                (parsedOrigin.protocol === "https:" ||
+                    parsedOrigin.protocol === "http:")
+            );
+        } catch {
+            return false;
+        }
+    }
+
     // Handle password submission.
     function handleLogin(req, res) {
-        let body = "";
+        if (destroyed) {
+            res.writeHead(503);
+            return res.end("Sharing session is no longer active.");
+        }
+
+        if (!hasValidRequestOrigin(req)) {
+            sendLoginPage(res, "Invalid login request.", 403);
+            req.resume();
+            return;
+        }
+
+        const contentType = req.headers["content-type"] || "";
+
+        if (
+            typeof contentType !== "string" ||
+            !contentType.toLowerCase().startsWith(
+                "application/x-www-form-urlencoded"
+            )
+        ) {
+            sendLoginPage(res, "Unsupported request format.", 415);
+            req.resume();
+            return;
+        }
+
+        const declaredLength = Number(req.headers["content-length"]);
+
+        if (
+            Number.isFinite(declaredLength) &&
+            declaredLength > MAX_REQUEST_BODY_BYTES
+        ) {
+            sendLoginPage(res, "Request too large.", 413);
+            req.resume();
+            return;
+        }
+
         let bodyBytes = 0;
+        const chunks = [];
         let finished = false;
 
         function rejectRequest(status, message) {
@@ -768,19 +905,19 @@ p {
         req.on("data", chunk => {
             if (finished) return;
 
-            if (bodyBytes + chunk.length > MAX_REQUEST_BODY_BYTES) {
-                rejectRequest(413, "Request too large.");
+            bodyBytes += chunk.length;
 
+            if (bodyBytes > MAX_REQUEST_BODY_BYTES) {
+                rejectRequest(413, "Request too large.");
                 req.resume();
                 return;
             }
 
-            bodyBytes += chunk.length;
-            body += chunk.toString("utf8");
+            chunks.push(chunk);
         });
 
         req.on("end", () => {
-            if (finished) return;
+            if (finished || destroyed) return;
 
             const client = getClientKey(req);
             const record = getAttemptRecord(client);
@@ -799,8 +936,27 @@ p {
                 return;
             }
 
+            const body = Buffer.concat(chunks).toString("utf8");
             const params = new URLSearchParams(body);
             const submittedPassword = params.get("password") || "";
+
+            const submittedPasswordBytes =
+                Buffer.byteLength(submittedPassword, "utf8");
+
+            if (
+                submittedPasswordBytes > MAX_PASSWORD_BYTES
+            ) {
+                record.count++;
+                record.lastAttemptAt = Date.now();
+
+                if (record.count >= 5) {
+                    record.count = 0;
+                    record.blockedUntil = Date.now() + 60000;
+                }
+
+                rejectRequest(401, "Incorrect password.");
+                return;
+            }
 
             // Limit simultaneous password hashing.
             if (activeHashJobs >= MAX_CONCURRENT_HASH_JOBS) {
@@ -817,7 +973,7 @@ p {
                 (error, derivedKey) => {
                     activeHashJobs--;
 
-                    if (finished) return;
+                    if (finished || destroyed) return;
 
                     if (error) {
                         rejectRequest(500, "Authentication failed.");
@@ -842,6 +998,17 @@ p {
                         return;
                     }
 
+                    // Prevent unbounded session storage.
+                    cleanup();
+
+                    if (sessions.size >= MAX_ACTIVE_SESSIONS) {
+                        rejectRequest(
+                            503,
+                            "Authentication is temporarily unavailable."
+                        );
+                        return;
+                    }
+
                     // Successful authentication resets attempts.
                     attempts.delete(client);
 
@@ -860,41 +1027,77 @@ p {
             );
         });
 
+        req.on("aborted", () => {
+            finished = true;
+            chunks.length = 0;
+        });
+
         req.on("error", () => {
             if (finished) return;
 
             finished = true;
 
-            if (!res.headersSent) {
+            if (!res.headersSent && !res.destroyed) {
                 res.writeHead(400);
+                res.end();
             }
-
-            res.end();
         });
     }
 
     // Route authentication requests.
     function handle(req, res) {
-        const pathname = new URL(
-            req.url,
-            "http://localhost"
-        ).pathname;
+        if (destroyed) {
+            res.writeHead(503);
+            res.end("Sharing session is no longer active.");
+            return true;
+        }
 
-        if (
-            pathname === "/__easedemo/login" &&
-            req.method === "POST"
-        ) {
-            handleLogin(req, res);
+        let pathname;
+
+        try {
+            pathname = new URL(
+                req.url,
+                "http://localhost"
+            ).pathname;
+        } catch {
+            res.writeHead(400);
+            res.end("Invalid request URL.");
+            return true;
+        }
+
+        if (pathname === "/__easedemo/login") {
+            if (req.method === "POST") {
+                handleLogin(req, res);
+            } else {
+                res.writeHead(405, {
+                    Allow: "POST"
+                });
+                res.end("Method not allowed.");
+            }
+
             return true;
         }
 
         return false;
     }
 
+    // Invalidate every authentication session and stop cleanup.
+    function destroy() {
+        if (destroyed) return;
+
+        destroyed = true;
+
+        clearInterval(cleanupTimer);
+
+        sessions.clear();
+        attempts.clear();
+    }
+
     return {
         handle,
         isAuthorized,
-        sendLoginPage
+        sendLoginPage,
+        destroy
     };
 }
 

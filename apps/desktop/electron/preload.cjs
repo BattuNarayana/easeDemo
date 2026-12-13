@@ -14,6 +14,18 @@ contextBridge.exposeInMainWorld("easeDemo", {
         });
     },
 
+    startProjectSharing: (
+        projectFolder,
+        password,
+        durationMinutes
+    ) => {
+        return ipcRenderer.invoke("sharing:start-project", {
+            projectFolder,
+            password,
+            durationMinutes
+        });
+    },
+
     getSharingStatus: () =>
         ipcRenderer.invoke("sharing:status"),
 
@@ -22,6 +34,9 @@ contextBridge.exposeInMainWorld("easeDemo", {
 
     detectApplications: () =>
         ipcRenderer.invoke("applications:detect"),
+
+    selectProjectFolder: () =>
+        ipcRenderer.invoke("project:select-folder"),
 
     onSharingExpired: (callback) => {
         const listener = () => callback();
