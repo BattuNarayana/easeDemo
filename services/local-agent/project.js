@@ -1,7 +1,11 @@
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
+
+const BUILD_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_BUILD_OUTPUT = 100000;
 
 function inspectViteProject(root) {
     const packagePath = path.join(root, "package.json");
@@ -36,10 +40,7 @@ function inspectViteProject(root) {
         return null;
     }
 
-    return {
-        root,
-        outputDirectory: path.join(root, "dist")
-    };
+    return { root };
 }
 
 function findViteProjects(selectedFolder) {
@@ -117,98 +118,340 @@ function validateViteProject(projectFolder) {
     return projects[0];
 }
 
-function runBuild(projectRoot) {
-    return new Promise((resolve, reject) => {
-        const isWindows = process.platform === "win32";
 
-        const command = isWindows ? "cmd.exe" : "npm";
 
-        const args = isWindows
-            ? ["/d", "/s", "/c", "npm run build"]
-            : ["run", "build"];
 
-        const child = spawn(command, args, {
-            cwd: projectRoot,
-            windowsHide: true,
-            stdio: ["ignore", "pipe", "pipe"]
-        });
+async function runBuild(projectRoot, outputDirectory) {
+    let output = "";
+    const deadline = Date.now() + BUILD_TIMEOUT_MS;
 
-        let output = "";
-        let settled = false;
+    function collect(data) {
+        output += data.toString();
 
-        const timeout = setTimeout(() => {
-            child.kill();
-            finish(
-                new Error("Production build timed out after 5 minutes.")
+        if (output.length > MAX_BUILD_OUTPUT) {
+            output = output.slice(-MAX_BUILD_OUTPUT);
+        }
+    }
+
+    function resolveBin(packageName, binName) {
+        let entry;
+
+        try {
+            entry = require.resolve(packageName, {
+                paths: [projectRoot]
+            });
+        } catch {
+            throw new Error(
+                `Required project dependency not found: ${packageName}`
             );
-        }, 5 * 60 * 1000);
+        }
 
-        function collect(data) {
-            output += data.toString();
+        let directory = path.dirname(entry);
 
-            if (output.length > 100000) {
-                output = output.slice(-100000);
+        while (directory !== path.dirname(directory)) {
+            const packagePath = path.join(
+                directory,
+                "package.json"
+            );
+
+            if (fs.existsSync(packagePath)) {
+                const pkg = JSON.parse(
+                    fs.readFileSync(packagePath, "utf8")
+                );
+
+                if (pkg.name === packageName) {
+                    const bin = pkg.bin;
+
+                    const relativeBin =
+                        typeof bin === "string"
+                            ? bin
+                            : bin?.[binName];
+
+                    if (!relativeBin) {
+                        throw new Error(
+                            `Executable "${binName}" not found in ${packageName}.`
+                        );
+                    }
+
+                    return path.join(directory, relativeBin);
+                }
             }
+
+            directory = path.dirname(directory);
         }
 
-        function finish(error, result) {
-            if (settled) return;
+        throw new Error(
+            `Unable to locate ${packageName} executable.`
+        );
+    }
 
-            settled = true;
-            clearTimeout(timeout);
+    function terminateChild(child) {
+        return new Promise(resolveTermination => {
+            if (
+                child.exitCode !== null ||
+                child.signalCode !== null
+            ) {
+                resolveTermination();
+                return;
+            }
 
-            if (error) reject(error);
-            else resolve(result);
-        }
+            if (process.platform === "win32") {
+                const killer = spawn(
+                    "taskkill",
+                    ["/PID", String(child.pid), "/T", "/F"],
+                    {
+                        windowsHide: true,
+                        stdio: "ignore"
+                    }
+                );
 
-        child.stdout.on("data", collect);
-        child.stderr.on("data", collect);
+                let completed = false;
 
-        child.once("error", error => {
-            finish(
-                new Error(`Unable to start npm: ${error.message}`)
-            );
+                function finishTermination() {
+                    if (completed) return;
+                    completed = true;
+
+                    if (
+                        child.exitCode === null &&
+                        child.signalCode === null
+                    ) {
+                        try {
+                            child.kill();
+                        } catch {
+                            // The process may already have exited.
+                        }
+                    }
+
+                    resolveTermination();
+                }
+
+                killer.once("error", finishTermination);
+                killer.once("close", finishTermination);
+                return;
+            }
+
+            try {
+                process.kill(-child.pid, "SIGTERM");
+            } catch {
+                try {
+                    child.kill("SIGTERM");
+                } catch {
+                    // The process may already have exited.
+                }
+            }
+
+            const forceKill = setTimeout(() => {
+                try {
+                    process.kill(-child.pid, "SIGKILL");
+                } catch {
+                    try {
+                        child.kill("SIGKILL");
+                    } catch {
+                        // The process may already have exited.
+                    }
+                }
+            }, 3000);
+
+            forceKill.unref();
+
+            child.once("close", () => {
+                clearTimeout(forceKill);
+                resolveTermination();
+            });
         });
+    }
 
-        child.once("close", code => {
-            if (code !== 0) {
-                finish(
+    function runCommand(script, args) {
+        return new Promise((resolveCommand, rejectCommand) => {
+            const remainingTime = deadline - Date.now();
+
+            if (remainingTime <= 0) {
+                rejectCommand(
                     new Error(
-                        `Vite production build failed.\n\n${output.slice(-12000)}`
+                        "Production build timed out after 5 minutes."
                     )
                 );
                 return;
             }
 
-            finish(null, output);
+            const child = spawn(
+                process.execPath,
+                [script, ...args],
+                {
+                    cwd: projectRoot,
+                    windowsHide: true,
+                    detached: process.platform !== "win32",
+                    stdio: ["ignore", "pipe", "pipe"]
+                }
+            );
+
+            let settled = false;
+            let timedOut = false;
+
+            const timeout = setTimeout(() => {
+                timedOut = true;
+                terminateChild(child).catch(() => {
+                    try {
+                        child.kill();
+                    } catch {
+                        // The process may already have exited.
+                    }
+                });
+            }, remainingTime);
+
+            function finish(error) {
+                if (settled) return;
+
+                settled = true;
+                clearTimeout(timeout);
+
+                if (error) rejectCommand(error);
+                else resolveCommand();
+            }
+
+            child.stdout.on("data", collect);
+            child.stderr.on("data", collect);
+
+            child.once("error", error => {
+                finish(error);
+            });
+
+            child.once("close", code => {
+                if (timedOut) {
+                    finish(
+                        new Error(
+                            "Production build timed out after 5 minutes."
+                        )
+                    );
+                } else if (code === 0) {
+                    finish();
+                } else {
+                    finish(
+                        new Error(
+                            `Build command failed with exit code ${code}.`
+                        )
+                    );
+                }
+            });
         });
-    });
+    }
+
+    try {
+        const packageJson = JSON.parse(
+            fs.readFileSync(
+                path.join(projectRoot, "package.json"),
+                "utf8"
+            )
+        );
+
+        const buildScript = packageJson.scripts?.build || "";
+
+        const isStandardBuild =
+            /^\s*(?:tsc\s+-b\s*&&\s*)?vite\s+build\s*$/.test(
+                buildScript
+            );
+
+        if (!isStandardBuild) {
+            throw new Error(
+                "Unsupported Vite build script. easeDemo currently supports 'vite build' and 'tsc -b && vite build'."
+            );
+        }
+
+        if (buildScript.includes("tsc -b")) {
+            console.log("[easeDemo] Running TypeScript compilation...");
+
+            const tsc = resolveBin("typescript", "tsc");
+
+            await runCommand(tsc, ["-b"]);
+        }
+
+        console.log("[easeDemo] Running Vite production build...");
+
+        const vite = resolveBin("vite", "vite");
+
+        await runCommand(vite, [
+            "build",
+            "--outDir",
+            outputDirectory,
+            "--emptyOutDir"
+        ]);
+
+        console.log("[easeDemo] Production build completed.");
+
+        return output;
+    } catch (error) {
+        throw new Error(
+            `${error.message}\n\n${output.slice(-12000)}`
+        );
+    }
 }
+
+
 
 async function buildViteProject(projectFolder) {
     const project = validateViteProject(projectFolder);
+
+    const outputDirectory = fs.mkdtempSync(
+        path.join(os.tmpdir(), "easedemo-vite-")
+    );
+
+    const cleanup = async () => {
+        await fs.promises.rm(outputDirectory, {
+            recursive: true,
+            force: true,
+            maxRetries: 3,
+            retryDelay: 200
+        });
+    };
 
     console.log(
         "[easeDemo] Building Vite project:",
         project.root
     );
 
-    await runBuild(project.root);
-
-    const indexPath = path.join(
-        project.outputDirectory,
-        "index.html"
+    console.log(
+        "[easeDemo] Temporary output directory:",
+        outputDirectory
     );
 
-    if (!fs.existsSync(indexPath)) {
-        throw new Error(
-            "Build completed, but the dist/index.html file was not found."
+    try {
+        await runBuild(project.root, outputDirectory);
+
+        const indexPath = path.join(
+            outputDirectory,
+            "index.html"
         );
+
+        if (
+            !fs.existsSync(indexPath) ||
+            !fs.statSync(indexPath).isFile()
+        ) {
+            throw new Error(
+                "Build completed, but the temporary output directory does not contain index.html."
+            );
+        }
+
+        console.log(
+            "[easeDemo] Production build completed."
+        );
+
+        return {
+            ...project,
+            outputDirectory,
+            cleanup
+        };
+    } catch (error) {
+        try {
+            await cleanup();
+        } catch (cleanupError) {
+            console.error(
+                "[easeDemo] Temporary build cleanup failed:",
+                cleanupError.message
+            );
+        }
+
+        throw error;
     }
-
-    console.log("[easeDemo] Production build completed.");
-
-    return project;
 }
 
 module.exports = {

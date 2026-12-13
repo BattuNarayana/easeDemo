@@ -131,12 +131,10 @@ function normalizeArguments(hostOrPort, portOrPassword, password) {
     let resolvedPassword;
 
     if (typeof hostOrPort === "number") {
-        // Legacy: startSession(port, password)
         host = "127.0.0.1";
         port = hostOrPort;
         resolvedPassword = portOrPassword;
     } else {
-        // Current: startSession(host, port, password)
         host = hostOrPort || "127.0.0.1";
         port = portOrPassword;
         resolvedPassword = password;
@@ -163,7 +161,8 @@ async function startSessionResources(
     host,
     port,
     suppliedPassword,
-    staticServer = null
+    staticServer = null,
+    buildCleanup = null
 ) {
     let auth = null;
     let proxy = null;
@@ -213,7 +212,7 @@ async function startSessionResources(
                 }
             }
 
-            // Invalidate all authentication sessions.
+            // Invalidate authentication sessions.
             if (auth) {
                 try {
                     auth.destroy();
@@ -227,15 +226,38 @@ async function startSessionResources(
                 }
             }
 
-            // Stop the project's static server, if present.
+            // Stop the static server before deleting its files.
             if (staticServer) {
                 try {
                     await staticServer.stop();
                     staticServer = null;
+
+                    console.log(
+                        "[easeDemo] Static server stopped."
+                    );
                 } catch (error) {
                     errors.push(
                         new Error(
                             `Static server shutdown failed: ${error.message}`
+                        )
+                    );
+                }
+            }
+
+            // Delete the temporary production build only after
+            // the static server has stopped successfully.
+            if (!staticServer && buildCleanup) {
+                try {
+                    await buildCleanup();
+                    buildCleanup = null;
+
+                    console.log(
+                        "[easeDemo] Temporary production build removed."
+                    );
+                } catch (error) {
+                    errors.push(
+                        new Error(
+                            `Temporary build cleanup failed: ${error.message}`
                         )
                     );
                 }
@@ -256,7 +278,7 @@ async function startSessionResources(
         try {
             await stopPromise;
         } catch (error) {
-            // Permit another cleanup attempt.
+            // Retain failed resources and allow another cleanup attempt.
             stopPromise = null;
             throw error;
         }
@@ -393,6 +415,7 @@ async function startViteProjectSession(
     reserveSession();
 
     let staticServer = null;
+    let buildCleanup = null;
 
     try {
         console.log(
@@ -403,12 +426,15 @@ async function startViteProjectSession(
 
         if (
             !buildResult ||
-            typeof buildResult.outputDirectory !== "string"
+            typeof buildResult.outputDirectory !== "string" ||
+            typeof buildResult.cleanup !== "function"
         ) {
             throw new Error(
-                "Project build did not return a valid output directory."
+                "Project build did not return valid output and cleanup information."
             );
         }
+
+        buildCleanup = buildResult.cleanup;
 
         console.log(
             "[easeDemo] Project build completed."
@@ -422,33 +448,62 @@ async function startViteProjectSession(
             "[easeDemo] Starting project sharing session..."
         );
 
+        // Transfer ownership of these resources to startSessionResources.
+        // That function now controls their complete lifecycle.
+        const server = staticServer;
+        const cleanup = buildCleanup;
+
+        staticServer = null;
+        buildCleanup = null;
+
         return await startSessionResources(
-            staticServer.host,
-            staticServer.port,
+            server.host,
+            server.port,
             password,
-            staticServer
+            server,
+            cleanup
         );
     } catch (error) {
+        const cleanupErrors = [];
+
         if (staticServer) {
             try {
                 await staticServer.stop();
                 staticServer = null;
             } catch (cleanupError) {
-                console.error(
-                    "[easeDemo] Static server cleanup failed:",
-                    cleanupError
-                );
-
-                throw new AggregateError(
-                    [error, cleanupError],
-                    "Project sharing failed and static server cleanup was incomplete."
+                cleanupErrors.push(
+                    new Error(
+                        `Static server cleanup failed: ${cleanupError.message}`
+                    )
                 );
             }
         }
 
-        // Release the lock only if no resources remain.
-        if (!staticServer) {
+        // Never delete build files if their server could not stop.
+        if (!staticServer && buildCleanup) {
+            try {
+                await buildCleanup();
+                buildCleanup = null;
+            } catch (cleanupError) {
+                cleanupErrors.push(
+                    new Error(
+                        `Temporary build cleanup failed: ${cleanupError.message}`
+                    )
+                );
+            }
+        }
+
+        // Release the lock only when all locally owned resources
+        // have been cleaned up.
+        if (!staticServer && !buildCleanup) {
             releaseSession();
+        }
+
+        if (cleanupErrors.length > 0) {
+            throw new AggregateError(
+                [error, ...cleanupErrors],
+                "Project sharing failed and resource cleanup was incomplete."
+            );
         }
 
         throw error;

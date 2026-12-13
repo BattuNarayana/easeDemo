@@ -2,6 +2,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
 const HOST = "127.0.0.1";
 const SHUTDOWN_TIMEOUT = 5000;
@@ -81,7 +82,6 @@ async function resolveFile(rootDirectory, pathname) {
         return null;
     }
 
-    // Reject malformed or potentially dangerous paths.
     if (
         decodedPath.includes("\0") ||
         decodedPath.includes("\\")
@@ -98,7 +98,6 @@ async function resolveFile(rootDirectory, pathname) {
         normalizedPath
     );
 
-    // First containment check before touching the filesystem.
     if (!isPathInside(rootDirectory, requestedPath)) {
         return null;
     }
@@ -106,7 +105,6 @@ async function resolveFile(rootDirectory, pathname) {
     try {
         let realPath = await fs.promises.realpath(requestedPath);
 
-        // Resolve symlinks and ensure they remain inside the build.
         if (!isPathInside(rootDirectory, realPath)) {
             return null;
         }
@@ -136,6 +134,86 @@ async function resolveFile(rootDirectory, pathname) {
     } catch {
         return null;
     }
+}
+
+function getCacheControl(filePath, rootDirectory) {
+    const relativePath = path.relative(
+        rootDirectory,
+        filePath
+    ).split(path.sep).join("/");
+
+    const extension = path.extname(filePath).toLowerCase();
+
+    if (
+        relativePath === "index.html" ||
+        extension === ".html" ||
+        extension === ".htm"
+    ) {
+        return "no-cache";
+    }
+
+    // Vite production assets normally use content hashes
+    // in their filenames, e.g. index-D8x7aP2m.js.
+    const fileName = path.basename(filePath);
+
+    const hasContentHash =
+        /-[A-Za-z0-9_-]{8,}\.[^./]+$/.test(fileName);
+
+    if (
+        relativePath.startsWith("assets/") &&
+        hasContentHash
+    ) {
+        return "public, max-age=31536000, immutable";
+    }
+
+    return "no-cache";
+}
+
+function createETag(stats) {
+    const hashInput = `${stats.size}-${stats.mtimeMs}`;
+
+    const hash = crypto
+        .createHash("sha1")
+        .update(hashInput)
+        .digest("base64url");
+
+    return `"${hash}"`;
+}
+
+function isNotModified(req, etag, lastModified) {
+    const ifNoneMatch = req.headers["if-none-match"];
+
+    if (ifNoneMatch) {
+        return ifNoneMatch
+            .split(",")
+            .some(value => {
+                const candidate = value.trim();
+
+                return (
+                    candidate === "*" ||
+                    candidate === etag ||
+                    candidate === `W/${etag}`
+                );
+            });
+    }
+
+    const ifModifiedSince = req.headers["if-modified-since"];
+
+    if (!ifModifiedSince) {
+        return false;
+    }
+
+    const requestTime = Date.parse(ifModifiedSince);
+
+    if (Number.isNaN(requestTime)) {
+        return false;
+    }
+
+    const fileTime = Math.floor(
+        new Date(lastModified).getTime() / 1000
+    ) * 1000;
+
+    return fileTime <= requestTime;
 }
 
 async function startStaticServer(directory) {
@@ -179,6 +257,7 @@ async function startStaticServer(directory) {
     }
 
     const sockets = new Set();
+
     let stopping = false;
     let stopPromise = null;
 
@@ -217,15 +296,12 @@ async function startStaticServer(directory) {
             return;
         }
 
-        // Resolve the requested file securely.
         let resolved = await resolveFile(
             rootDirectory,
             pathname
         );
 
-        // Support client-side routing for SPA applications.
-        // Requests containing a file extension must not fall back
-        // to index.html when the requested asset is missing.
+        // SPA routing fallback.
         if (!resolved) {
             let decodedPath;
 
@@ -284,12 +360,32 @@ async function startStaticServer(directory) {
             MIME_TYPES[extension] ||
             "application/octet-stream";
 
+        const etag = createETag(stats);
+
+        const lastModified = stats.mtime.toUTCString();
+
         const headers = {
             "Content-Type": contentType,
             "Content-Length": stats.size,
-            "Cache-Control": "no-cache",
+            "Cache-Control": getCacheControl(
+                filePath,
+                rootDirectory
+            ),
+            "ETag": etag,
+            "Last-Modified": lastModified,
             "X-Content-Type-Options": "nosniff"
         };
+
+        if (isNotModified(req, etag, lastModified)) {
+            res.writeHead(304, {
+                "Cache-Control": headers["Cache-Control"],
+                "ETag": etag,
+                "Last-Modified": lastModified
+            });
+
+            res.end();
+            return;
+        }
 
         if (req.method === "HEAD") {
             res.writeHead(200, headers);
@@ -299,7 +395,6 @@ async function startStaticServer(directory) {
 
         const stream = fs.createReadStream(filePath);
 
-        // Handle file-stream errors explicitly.
         stream.on("error", error => {
             console.error(
                 "[easeDemo] Static file read error:",
@@ -317,7 +412,6 @@ async function startStaticServer(directory) {
             }
         });
 
-        // Stop reading if the requesting client disconnects.
         res.on("close", () => {
             if (!res.writableEnded) {
                 stream.destroy();
@@ -348,6 +442,7 @@ async function startStaticServer(directory) {
     await new Promise((resolve, reject) => {
         const onError = error => {
             server.removeListener("listening", onListening);
+
             reject(
                 new Error(
                     `Could not start static server: ${error.message}`
@@ -437,7 +532,6 @@ async function startStaticServer(directory) {
                     }
                 }
 
-                // Allow active requests a short grace period.
                 shutdownTimer = setTimeout(() => {
                     for (const socket of sockets) {
                         socket.destroy();
