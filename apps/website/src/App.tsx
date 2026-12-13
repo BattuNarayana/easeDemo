@@ -28,6 +28,9 @@ const steps = [
   ["03", "Start sharing", "Get your public URL, copy it and share it with anyone."]
 ];
 
+const DOWNLOAD_URL =
+  "https://github.com/BattuNarayana/easeDemo/releases/download/v1.0.0/easeDemo.Setup.1.0.0.exe";
+
 function App() {
   return (
     <div className="min-h-screen overflow-hidden bg-[#08090d] text-white">
@@ -42,9 +45,12 @@ function App() {
           <a href="#about" className="transition hover:text-white">About</a>
         </div>
 
-        <a href="#how-it-works" className="rounded-full border border-white/15 px-5 py-2.5 text-sm transition hover:border-violet-400 hover:bg-violet-500/10">
-          Get started ↗
-        </a>
+        <a
+  href={DOWNLOAD_URL}
+  className="rounded-full border border-violet-400/40 bg-violet-500/10 px-5 py-2.5 text-sm text-violet-300 transition hover:bg-violet-500/20"
+>
+  Download ↗
+</a>
       </nav>
 
       <main>
@@ -69,13 +75,20 @@ function App() {
           </p>
 
           <div className="relative mt-9 flex flex-col gap-4 sm:flex-row">
-            <a href="#how-it-works" className="rounded-xl bg-violet-600 px-7 py-3.5 font-semibold transition hover:bg-violet-500">
-              Discover easeDemo <span className="ml-2">→</span>
-            </a>
-            <a href="#features" className="rounded-xl border border-white/15 px-7 py-3.5 font-semibold text-gray-300 transition hover:bg-white/5">
-              Explore features
-            </a>
-          </div>
+  <a
+    href={DOWNLOAD_URL}
+    className="rounded-xl bg-violet-600 px-7 py-3.5 font-semibold transition hover:bg-violet-500"
+  >
+    Download for Windows <span className="ml-2">↓</span>
+  </a>
+
+  <a
+    href="#how-it-works"
+    className="rounded-xl border border-white/15 px-7 py-3.5 font-semibold text-gray-300 transition hover:bg-white/5"
+  >
+    How it works
+  </a>
+</div>
 
           <div className="relative mt-16 w-full max-w-4xl rounded-2xl border border-white/10 bg-[#11131c] p-3 text-left shadow-2xl shadow-violet-950/30 sm:p-5">
             <div className="flex items-center justify-between border-b border-white/10 pb-4">
